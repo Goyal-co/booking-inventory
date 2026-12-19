@@ -62,7 +62,18 @@ export async function fetchEoiLeadIdentity(query: {
 
   const params = new URLSearchParams();
   if (query.leadId?.trim()) params.set("leadId", query.leadId.trim());
-  const phone = query.phone?.replace(/\D/g, "").slice(-10);
+  const rawPhone = query.phone?.trim() || "";
+  const digits = rawPhone.replace(/\D/g, "");
+  const phone =
+    digits.length === 12 && digits.startsWith("91") && /^[6-9]\d{9}$/.test(digits.slice(2))
+      ? digits.slice(2)
+      : digits.length === 10 && /^[6-9]\d{9}$/.test(digits)
+        ? digits
+        : digits.length > 10
+          ? `+${digits}`
+          : digits.length >= 8
+            ? digits
+            : "";
   if (phone) params.set("phone", phone);
   if (query.email?.trim()) params.set("email", query.email.trim());
   if (![...params.keys()].length) return null;

@@ -3,6 +3,31 @@ import { mapDigitalFormToTitanPayload } from "@goyal/ecosystem-contracts";
 import { prisma } from "../index";
 import { sendEmail, blockNotificationEmail } from "@booking/email";
 
+const INDIAN_MOBILE = /^[6-9]\d{9}$/;
+
+/** India stays 10 digits; foreign numbers keep + and country code. */
+export function normalizeCustomerPhone(raw: string): string {
+  const trimmed = String(raw || "").trim();
+  const digits = trimmed.replace(/\D/g, "");
+  if (!digits) return "";
+  if (INDIAN_MOBILE.test(digits)) return digits;
+  if (digits.length === 12 && digits.startsWith("91") && INDIAN_MOBILE.test(digits.slice(2))) {
+    return digits.slice(2);
+  }
+  if (digits.length === 11 && digits.startsWith("0") && INDIAN_MOBILE.test(digits.slice(1))) {
+    return digits.slice(1);
+  }
+  if (trimmed.startsWith("+") || digits.length > 10) return `+${digits}`;
+  return digits;
+}
+
+/** CRM historically expects Indian 10-digit phones; foreign numbers keep country code digits. */
+export function phoneForCrm(raw: string): string {
+  const normalized = normalizeCustomerPhone(raw);
+  if (INDIAN_MOBILE.test(normalized)) return normalized;
+  return normalized.replace(/^\+/, "") || String(raw || "").trim();
+}
+
 export async function logIntegrationSync(
   system: IntegrationSystem,
   entityType: string,
@@ -396,7 +421,7 @@ export async function registerWalkInLead(input: {
           organizationId: input.organizationId,
           ...(localProjectId ? { projectId: localProjectId } : {}),
           customerName: input.customerName,
-          customerPhone: input.customerPhone,
+          customerPhone: normalizeCustomerPhone(input.customerPhone) || input.customerPhone,
           customerEmail: email,
           source: LeadSource.DIRECT_WALKIN,
           registeredById: input.registeredById,
@@ -452,7 +477,7 @@ export async function registerWalkInLead(input: {
       const punchedAt = new Date().toISOString();
       const minimalPayload = {
         fullName: input.customerName.trim(),
-        phone: input.customerPhone.replace(/\D/g, "").slice(-10) || input.customerPhone,
+        phone: phoneForCrm(input.customerPhone),
         ...(email ? { email } : {}),
         ...(projectName ? { projectName } : {}),
         leadId,
@@ -537,7 +562,11 @@ export async function registerWalkInLead(input: {
 export async function searchLeads(organizationId: string, query: string) {
   const q = query.trim();
   const digits = q.replace(/\D/g, "");
-  const phoneTail = digits.length >= 7 ? digits.slice(-10) : "";
+  const normalizedPhone = digits ? normalizeCustomerPhone(q) : "";
+  const phoneTail =
+    digits.length >= 7 && (INDIAN_MOBILE.test(digits) || (digits.length === 12 && digits.startsWith("91")))
+      ? digits.slice(-10)
+      : "";
   const looksLikeEmail = q.includes("@");
 
   return prisma.leadRegistry.findMany({
@@ -546,6 +575,8 @@ export async function searchLeads(organizationId: string, query: string) {
       OR: [
         { leadId: { contains: q, mode: "insensitive" } },
         { customerPhone: { contains: q } },
+        ...(digits ? [{ customerPhone: { contains: digits } }] : []),
+        ...(normalizedPhone && normalizedPhone !== q ? [{ customerPhone: { contains: normalizedPhone } }] : []),
         ...(phoneTail ? [{ customerPhone: { contains: phoneTail } }] : []),
         { customerName: { contains: q, mode: "insensitive" } },
         { customerEmail: { contains: q, mode: "insensitive" } },
@@ -997,16 +1028,12 @@ export async function assignLeadToSales(
     throw new Error("Lead not found");
   }
 
-  const localProjectId =
-    (await resolveLocalBookingProjectId(existing.organizationId, {
-      projectId: visiting?.projectId,
-      projectName: visiting?.projectName,
-    })) || existing.projectId || undefined;
-
-  const baseIntent = stripBookedIntent(existing?.intentType);
-  const nextIntent = visiting?.projectName
-    ? `eoi:${visiting.projectName}`
-    : baseIntent || undefined;
+  const visitingProjectId = await resolveLocalBookingProjectId(existing.organizationId, {
+    projectId: visiting?.projectId,
+    projectName: visiting?.projectName,
+  });
+  // Keep the punched/registered project on the lead. The site visit records today's desk project.
+  const localProjectId = existing.projectId || visitingProjectId || undefined;
 
   const lead = await prisma.leadRegistry.update({
     where: { id: leadId },
@@ -1015,8 +1042,7 @@ export async function assignLeadToSales(
       siteVisitStatus: "COMPLETED",
       ...(visiting?.visitingPartnerCpId ? { cpId: visiting.visitingPartnerCpId } : {}),
       ...(visiting?.eoiCpLeadId ? { eoiCpLeadId: visiting.eoiCpLeadId } : {}),
-      ...(localProjectId ? { projectId: localProjectId } : {}),
-      ...(nextIntent ? { intentType: nextIntent } : {}),
+      ...(!existing.projectId && localProjectId ? { projectId: localProjectId } : {}),
     },
     include: {
       project: { select: { id: true, name: true } },
@@ -1024,7 +1050,7 @@ export async function assignLeadToSales(
     },
   });
 
-  const projectId = localProjectId || lead.project?.id || undefined;
+  const projectId = visitingProjectId || localProjectId || lead.project?.id || undefined;
   const projectName = visiting?.projectName || lead.project?.name || undefined;
 
   await prisma.siteVisit.create({
@@ -1238,8 +1264,7 @@ export async function ensureLeadSyncedToGoyalCrm(
         : `Reception Lead [${lead.leadId}]`;
 
   try {
-    const phone =
-      lead.customerPhone.replace(/\D/g, "").slice(-10) || lead.customerPhone;
+    const phone = phoneForCrm(lead.customerPhone);
     const email = lead.customerEmail?.trim() || undefined;
     const minimal = {
       fullName: lead.customerName.trim(),
@@ -1346,7 +1371,7 @@ export async function upsertLeadFromEoiCp(input: {
       ...(localProjectId ? { projectId: localProjectId } : {}),
       customerName: input.customerName,
       customerEmail: input.customerEmail,
-      customerPhone: input.customerPhone,
+      customerPhone: normalizeCustomerPhone(input.customerPhone) || input.customerPhone,
       source: LeadSource.CHANNEL_PARTNER,
       intentType: input.intentType,
       cpId: input.cpId,
@@ -1358,7 +1383,7 @@ export async function upsertLeadFromEoiCp(input: {
       eoiCpLeadId: input.eoiCpLeadId,
       customerName: input.customerName,
       customerEmail: input.customerEmail,
-      customerPhone: input.customerPhone,
+      customerPhone: normalizeCustomerPhone(input.customerPhone) || input.customerPhone,
       titanCrmId: crmRef ?? undefined,
       ...(looksUuid ? { goyalCrmId: crmRef } : {}),
       ...(looksLeadCode ? { goyalLeadCode: crmRef } : {}),
@@ -1382,11 +1407,11 @@ export async function upsertLeadFromTitanSearch(input: {
   intentType?: string;
   publicLeadId?: string;
 }) {
-  const phone = input.customerPhone.replace(/\D/g, "").slice(-10) || input.customerPhone;
+  const phone = normalizeCustomerPhone(input.customerPhone) || input.customerPhone;
   const leadId =
     input.publicLeadId?.trim() ||
     (input.cpId
-      ? `TITAN-${input.cpId}-${phone.slice(-4)}`
+      ? `TITAN-${input.cpId}-${phone.replace(/\D/g, "").slice(-4)}`
       : `TITAN-${input.titanCrmId}`.slice(0, 40));
 
   const existingByTitan = await prisma.leadRegistry.findFirst({
@@ -1537,10 +1562,10 @@ export async function upsertLeadFromGoyalCrm(input: {
   customerEmail?: string | null;
   projectName?: string | null;
 }) {
-  const phone = input.customerPhone.replace(/\D/g, "").slice(-10) || input.customerPhone;
+  const phone = normalizeCustomerPhone(input.customerPhone) || input.customerPhone;
   const publicLeadId =
     input.goyalLeadCode?.trim() ||
-    `GOYAL-${input.goyalCrmId.slice(0, 8)}-${phone.slice(-4)}`;
+    `GOYAL-${input.goyalCrmId.slice(0, 8)}-${phone.replace(/\D/g, "").slice(-4)}`;
 
   const existing = await prisma.leadRegistry.findFirst({
     where: {

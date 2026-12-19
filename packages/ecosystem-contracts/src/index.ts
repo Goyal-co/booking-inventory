@@ -37,9 +37,21 @@ export const digitalFormStepSchema = z.object({
 });
 
 export const walkInLeadSchema = z.object({
-  customerName: z.string().min(2),
-  customerPhone: z.string().min(10),
-  customerEmail: z.string().email().optional().or(z.literal("")),
+  customerName: z.string().min(2, "Enter the visitor's full name (at least 2 characters)."),
+  customerPhone: z
+    .string()
+    .trim()
+    .min(1, "Enter the visitor's mobile number.")
+    .max(20, "Enter a valid mobile number. India: 10 digits. Other countries: include country code, for example +14155552671.")
+    .refine((value) => {
+      const digits = value.replace(/\D/g, "");
+      return digits.length >= 8 && digits.length <= 15;
+    }, "Enter a valid mobile number. India: 10 digits. Other countries: include country code, for example +14155552671."),
+  customerEmail: z
+    .string()
+    .email("Enter a valid email address, or leave email blank.")
+    .optional()
+    .or(z.literal("")),
   projectId: z.string().cuid().optional().or(z.literal("")),
   projectName: z.string().min(1).max(200).optional().or(z.literal("")),
 });
@@ -47,7 +59,7 @@ export const walkInLeadSchema = z.object({
 
 export const leadAssignSchema = z
   .object({
-    salesUserId: z.string().cuid(),
+    salesUserId: z.string().cuid("Select a salesperson from the list."),
     notes: z.string().optional(),
     /** Channel partner the visitor is with today (when multiple CPs registered the same phone). */
     visitingPartnerCpId: z.string().min(1).max(120).optional(),

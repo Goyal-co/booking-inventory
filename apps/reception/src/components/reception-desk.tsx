@@ -383,6 +383,9 @@ function SalesAssignRow({
               </option>
             ))}
           </select>
+          {requireSales && !value ? (
+            <p className="mt-1 text-xs text-gray-500">Select a salesperson to enable check-in.</p>
+          ) : null}
         </div>
       </div>
       <div className="mt-3 space-y-2">
@@ -432,6 +435,19 @@ function SalesAssignRow({
       </div>
     </div>
   );
+}
+
+function receptionApiError(d: unknown, fallback: string, status?: number) {
+  if (status === 401) return "Your session expired. Sign in again, then retry this action.";
+  if (!d || typeof d !== "object") return fallback;
+  const err = (d as { error?: unknown }).error;
+  if (typeof err === "string" && err.trim()) return err;
+  if (err && typeof err === "object") {
+    const flat = err as { formErrors?: string[]; fieldErrors?: Record<string, string[]> };
+    const first = flat.formErrors?.[0] || Object.values(flat.fieldErrors || {}).flat()[0];
+    if (first) return first;
+  }
+  return fallback;
 }
 
 const TAB_META: Record<ReceptionDeskTab, { title: string; description: string }> = {
@@ -497,7 +513,15 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     projectName: "",
   });
   const [walkInSalesId, setWalkInSalesId] = useState("");
+  const [walkInErrors, setWalkInErrors] = useState<{
+    customerName?: string;
+    customerPhone?: string;
+    customerEmail?: string;
+    project?: string;
+  }>({});
   const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([]);
+  const [projectsError, setProjectsError] = useState("");
+  const [currentProjectId, setCurrentProjectId] = useState("");
 
   // EOI CRM
   const [eoiLeads, setEoiLeads] = useState<EoiLead[]>([]);
@@ -553,13 +577,22 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     } else {
       params.set("range", visitRange);
     }
-    const v = await fetch(`/api/visits/today?${params.toString()}`).then((r) => r.json());
-    setVisits(v.visits ?? []);
+    try {
+      const res = await fetch(`/api/visits/today?${params.toString()}`);
+      const v = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(receptionApiError(v, "Could not load site visits. Check your connection and click Refresh.", res.status));
+        return;
+      }
+      setVisits(Array.isArray(v.visits) ? v.visits : []);
+    } catch {
+      toast.error("Could not load site visits. Check your connection and click Refresh.");
+    }
   }, [visitRange, visitFrom, visitTo]);
 
   const reassignVisit = async () => {
     if (!reassignVisitId || !reassignSalesId) {
-      toast.error("Select a salesperson");
+      toast.error("Select a salesperson before saving this change.");
       return;
     }
     setReassignBusy(true);
@@ -571,7 +604,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast.error(d.error ?? "Failed to change salesperson");
+        toast.error(receptionApiError(d, "Could not change the salesperson. Select another salesperson and try again.", res.status));
         return;
       }
       toast.success(`Assigned to ${d.salesUser?.name ?? "salesperson"}`);
@@ -584,10 +617,11 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
   };
 
   const searchLocal = async () => {
+    try {
     const res = await fetch(`/api/leads/search?q=${encodeURIComponent(query)}`);
-    const d = await res.json();
+    const d = await res.json().catch(() => ({}));
     if (!res.ok) {
-      toast.error(d.error ?? "Search failed");
+      toast.error(receptionApiError(d, "Search failed. Check the Lead ID, mobile number, or email and try again.", res.status));
       return;
     }
     const nextLeads: LocalLead[] = d.leads ?? [];
@@ -637,8 +671,18 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
       const digits = query.replace(/\D/g, "");
       setWalkIn((w) => ({
         ...w,
-        customerPhone: digits.length >= 10 ? digits.slice(-10) : query,
+        customerPhone:
+          digits.length === 10 || (digits.length === 12 && digits.startsWith("91"))
+            ? digits.slice(-10)
+            : digits.length > 10
+              ? `+${digits}`
+              : digits.length >= 8
+                ? digits
+                : query,
       }));
+    }
+    } catch {
+      toast.error("Could not search. Check your connection and try again.");
     }
   };
 
@@ -663,7 +707,14 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
       if (searchTrim && !searchIsPhoneOnly && !searchIsEmail) params.set("search", searchTrim);
       if (searchIsEmail) params.set("email", searchTrim);
     } else if (searchIsPhoneOnly) {
-      params.set("phone", searchDigits.slice(-10));
+      params.set(
+        "phone",
+        searchDigits.length === 10 || (searchDigits.length === 12 && searchDigits.startsWith("91"))
+          ? searchDigits.slice(-10)
+          : searchTrim.startsWith("+") || searchDigits.length > 10
+            ? `+${searchDigits}`
+            : searchDigits,
+      );
     } else if (searchIsEmail) {
       params.set("email", searchTrim);
       params.set("search", searchTrim);
@@ -751,27 +802,61 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
 
   useEffect(() => {
     fetch("/api/salespersons/available")
-      .then((r) => r.json())
-      .then((d) => setSales(d.sales ?? []));
+      .then(async (r) => {
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          toast.error(receptionApiError(d, "Could not load salespersons. Refresh the page and try again.", r.status));
+          return;
+        }
+        setSales(d.sales ?? []);
+      })
+      .catch(() => toast.error("Could not load salespersons. Check your connection and refresh the page."));
     fetch("/api/projects")
-      .then((r) => r.json())
-      .then((d) => {
+      .then(async (r) => {
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          const message = receptionApiError(
+            d,
+            "Could not load your assigned projects. Refresh the page. If this continues, ask admin to assign projects to your reception account.",
+            r.status,
+          );
+          setProjects([]);
+          setProjectsError(message);
+          toast.error(message);
+          return;
+        }
         const list = Array.isArray(d.projects) ? d.projects : [];
         const next = list
           .filter((p: { id?: string; name?: string }) => p?.id && p?.name)
           .map((p: { id: string; name: string }) => ({ id: p.id, name: p.name }));
         setProjects(next);
-        // Auto-select a project so quick walk-in works even if user skips the picker.
-        if (next.length > 0) {
-          setWalkIn((w) => {
-            if (w.projectId) return w;
-            const preferred =
-              next.find((p: { name: string }) => /orchid/i.test(p.name)) || next[0];
-            return { ...w, projectId: preferred.id, projectName: preferred.name };
-          });
+        if (next.length === 0) {
+          setProjectsError("No projects are assigned to this reception account. Ask admin to assign projects, then refresh.");
+        } else {
+          setProjectsError("");
+        }
+        const stored =
+          typeof window !== "undefined"
+            ? window.localStorage.getItem("reception.currentProjectId") || ""
+            : "";
+        const preferred =
+          next.find((p: { id: string }) => p.id === stored) ||
+          (next.length === 1 ? next[0] : null);
+        if (preferred) {
+          setCurrentProjectId(preferred.id);
+          setWalkIn((w) =>
+            w.projectId
+              ? w
+              : { ...w, projectId: preferred.id, projectName: preferred.name },
+          );
         }
       })
-      .catch(() => setProjects([]));
+      .catch(() => {
+        const message = "Could not load your assigned projects. Check your connection and refresh the page.";
+        setProjects([]);
+        setProjectsError(message);
+        toast.error(message);
+      });
   }, []);
 
   useEffect(() => {
@@ -782,34 +867,63 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     if (tab === "eoi") void loadEoi(1);
   }, [tab, loadEoi]);
 
-  const formatWalkInError = (d: unknown) => {
-    if (!d || typeof d !== "object") return "Registration failed";
-    const err = (d as { error?: unknown }).error;
-    if (typeof err === "string" && err.trim()) return err;
-    if (err && typeof err === "object") {
-      const flat = err as { formErrors?: string[]; fieldErrors?: Record<string, string[]> };
-      const first =
-        flat.formErrors?.[0] ||
-        Object.values(flat.fieldErrors || {}).flat()[0];
-      if (first) return first;
+  const formatWalkInError = (d: unknown) =>
+    receptionApiError(d, "Could not register this walk-in. Enter the visitor name, mobile, and project, then try again.");
+
+  const walkInPhoneError = (phone: string) => {
+    const trimmed = phone.trim();
+    if (!trimmed) return "Enter the visitor's mobile number.";
+    const digits = trimmed.replace(/\D/g, "");
+    if (digits.length < 8 || digits.length > 15) {
+      return "Enter a valid mobile number. India: 10 digits. Other countries: include country code, for example +14155552671.";
     }
-    return "Registration failed";
+    return undefined;
+  };
+
+  const validateWalkIn = () => {
+    const next: typeof walkInErrors = {};
+    if (!walkIn.customerName.trim()) next.customerName = "Enter the visitor's full name.";
+    else if (walkIn.customerName.trim().length < 2) {
+      next.customerName = "Enter the visitor's full name (at least 2 characters).";
+    }
+    const phoneError = walkInPhoneError(walkIn.customerPhone);
+    if (phoneError) next.customerPhone = phoneError;
+    if (walkIn.customerEmail.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(walkIn.customerEmail.trim())) {
+      next.customerEmail = "Enter a valid email address, or leave email blank.";
+    }
+    if (projects.length > 1 && !(walkIn.projectId || currentProjectId)) {
+      next.project = "Select Current project at the top of this desk so the walk-in is recorded against the project they came for.";
+    }
+    setWalkInErrors(next);
+    const first = next.customerName || next.customerPhone || next.customerEmail || next.project;
+    if (first) toast.error(first);
+    return !first;
   };
 
   const registerWalkIn = async (alsoAssign = false, opts?: { skipOtp?: boolean }) => {
+    if (!validateWalkIn()) return;
+    const deskProject =
+      projects.find((p) => p.id === (walkIn.projectId || currentProjectId)) ||
+      (projects.length === 1 ? projects[0] : undefined);
     const payload = {
       customerName: walkIn.customerName,
       customerPhone: walkIn.customerPhone,
       customerEmail: walkIn.customerEmail || undefined,
-      projectId: walkIn.projectId || undefined,
-      projectName: walkIn.projectName || undefined,
+      projectId: deskProject?.id || walkIn.projectId || undefined,
+      projectName: deskProject?.name || walkIn.projectName || undefined,
     };
     // Server auto-picks a project when omitted — never block the button path.
-    const res = await fetch("/api/leads/walkin", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    let res: Response;
+    try {
+      res = await fetch("/api/leads/walkin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      toast.error("Could not register this walk-in. Check your connection and try again.");
+      return;
+    }
     const d = await res.json().catch(() => ({}));
     if (!res.ok) {
       toast.error(formatWalkInError(d));
@@ -839,6 +953,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
         return;
       }
     }
+    setWalkInErrors({});
     setWalkIn({
       customerName: "",
       customerPhone: "",
@@ -863,24 +978,41 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     opts?: { skipOtp?: boolean }
   ): Promise<boolean> => {
     const skipOtp = !!opts?.skipOtp;
-    if (!skipOtp && !/^\d{6}$/.test(siteVisitOtp)) {
-      toast.error("Enter the 6-digit OTP sent to the customer");
+    if (!salesUserId) {
+      toast.error("Select a salesperson before checking this visitor in.");
       return false;
     }
-    const res = await fetch(`/api/leads/${leadId}/assign`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        salesUserId,
-        otp: skipOtp ? undefined : siteVisitOtp,
-        skipOtp: skipOtp || undefined,
-        visitingPartnerCpId: partner?.visitingPartnerCpId,
-        visitingPartnerName: partner?.visitingPartnerName,
-        eoiCpLeadId: partner?.eoiCpLeadId,
-        projectId: partner?.projectId,
-        projectName: partner?.projectName,
-      }),
-    });
+    if (!skipOtp && !/^\d{6}$/.test(siteVisitOtp)) {
+      toast.error("Enter the 6-digit OTP sent to the customer email, or choose Proceed without OTP.");
+      return false;
+    }
+    const visitProject =
+      projects.find((p) => p.id === currentProjectId) ||
+      (projects.length === 1 ? projects[0] : undefined);
+    if (projects.length > 1 && !visitProject) {
+      toast.error("Select Current project at the top of this desk before checking in. The site visit will be recorded against that project.");
+      return false;
+    }
+    let res: Response;
+    try {
+      res = await fetch(`/api/leads/${leadId}/assign`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          salesUserId,
+          otp: skipOtp ? undefined : siteVisitOtp,
+          skipOtp: skipOtp || undefined,
+          visitingPartnerCpId: partner?.visitingPartnerCpId,
+          visitingPartnerName: partner?.visitingPartnerName,
+          eoiCpLeadId: partner?.eoiCpLeadId,
+          projectId: visitProject?.id || partner?.projectId,
+          projectName: visitProject?.name || partner?.projectName,
+        }),
+      });
+    } catch {
+      toast.error("Could not check in this visitor. Check your connection and try again.");
+      return false;
+    }
     if (res.ok) {
       const d = await res.json().catch(() => ({}));
       if (d.crmSynced) {
@@ -906,13 +1038,13 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
       return true;
     }
     const err = await res.json().catch(() => ({}));
-    toast.error(typeof err.error === "string" ? err.error : "Assign failed");
+    toast.error(receptionApiError(err, "Could not check in this visitor. Select a salesperson and try again.", res.status));
     return false;
   };
 
   const sendLeadOtp = async (leadId: string) => {
     if (!leadId) {
-      toast.error("Select a lead first, then send OTP");
+      toast.error("Select a lead first, then send the OTP to the customer email.");
       return;
     }
     setOtpSending(true);
@@ -920,12 +1052,14 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
       const res = await fetch(`/api/leads/${leadId}/otp/send`, { method: "POST" });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast.error(typeof d.error === "string" ? d.error : "Could not send OTP");
+        toast.error(receptionApiError(d, "Could not send OTP. Confirm the customer email is correct, or use Proceed without OTP.", res.status));
         if (typeof d.devOtp === "string") setSiteVisitOtp(d.devOtp);
         return;
       }
       toast.success(`OTP sent to ${d.email || "customer"}`);
       if (typeof d.devOtp === "string") setSiteVisitOtp(d.devOtp);
+    } catch {
+      toast.error("Could not send OTP. Check your connection, then try again or use Proceed without OTP.");
     } finally {
       setOtpSending(false);
     }
@@ -933,7 +1067,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
 
   const sendCrmLeadOtp = async (crmLead: EoiLead) => {
     if (!crmLead?.id) {
-      toast.error("Select a CRM lead first");
+      toast.error("Select the CRM lead for this visitor, then send OTP.");
       return;
     }
     setOtpSending(true);
@@ -973,7 +1107,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
   }) => {
     const titanCrmId = String(titanResult?.leadId ?? opts.publicLeadId ?? "").trim();
     if (!titanCrmId) {
-      toast.error("Missing Titan lead id");
+      toast.error("This CRM lead has no usable ID. Search again, or register the visitor as a walk-in.");
       return null;
     }
     const res = await fetch("/api/leads/from-titan", {
@@ -982,7 +1116,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
       body: JSON.stringify({
         titanCrmId,
         customerName: String(titanResult?.customerName ?? "Titan Guest"),
-        customerPhone: String(titanResult?.phone ?? query.replace(/\D/g, "").slice(-10) ?? ""),
+        customerPhone: String(titanResult?.phone ?? query),
         cpId: opts.cpId,
         partnerName: opts.partnerName,
         intentType: opts.tag,
@@ -1015,7 +1149,9 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
       // Never treat Lead ID digits (e.g. EOI-xxx123) as a phone number
       if (/^(EOI-|LEAD-)/i.test(query.trim())) return "";
       const digits = query.replace(/\D/g, "");
-      return digits.length >= 10 ? digits.slice(-10) : "";
+      if (digits.length === 10 || (digits.length === 12 && digits.startsWith("91"))) return digits.slice(-10);
+      if (digits.length > 10) return `+${digits}`;
+      return digits.length >= 8 ? digits : "";
     })();
     const phone =
       eoiIdentityHint?.primaryPhone ||
@@ -1059,7 +1195,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
       const crmOpt =
         crmOpts.find((o) => o.key === selectedCrmId) || crmOpts[0];
       if (!crmOpt) {
-        toast.error("Select a CRM lead first");
+        toast.error("Select the CRM lead for this visitor, then send OTP.");
         return;
       }
       if (crmOpt.source === "goyal" && crmOpt.goyal) {
@@ -1082,7 +1218,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
         setSelectedLeadId(leadId);
       }
       if (!leadId) {
-        toast.error("Could not resolve Titan CRM lead");
+        toast.error("Could not save this CRM lead for check-in. Search again, then send OTP or use Proceed without OTP.");
         return;
       }
       await sendLeadOtp(leadId);
@@ -1128,7 +1264,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     }
 
     if (!leadId) {
-      toast.error("Select a Partner Portal or CRM lead first");
+      toast.error("Select a Partner Portal or CRM lead first, then check in.");
       return;
     }
     await sendLeadOtp(leadId);
@@ -1136,20 +1272,24 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
 
   const confirmAndAssign = async (opts?: { skipOtp?: boolean }) => {
     const skipOtp = !!opts?.skipOtp;
+    if (projects.length > 1 && !currentProjectId) {
+      toast.error("Select Current project at the top of this desk before checking in. The site visit will be recorded against that project.");
+      return;
+    }
     if (selectedKind === "crm") {
       const crmOpts = buildCrmMatchOptions(titanResult, goyalEoiHits);
       const crmOpt =
         crmOpts.find((o) => o.key === selectedCrmId) || crmOpts[0];
       if (!crmOpt) {
-        toast.error("Select a CRM lead first");
+        toast.error("Select the CRM lead for this visitor, then check in.");
         return;
       }
       if (!assignSalesId) {
-        toast.error("Select a salesperson");
+        toast.error("Select a salesperson before checking this visitor in.");
         return;
       }
       if (!skipOtp && !/^\d{6}$/.test(siteVisitOtp)) {
-        toast.error("Enter the 6-digit OTP sent to the customer");
+        toast.error("Enter the 6-digit OTP sent to the customer email, or choose Proceed without OTP.");
         return;
       }
 
@@ -1170,13 +1310,16 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
               fullName: crm.fullName || undefined,
               phone: crm.phone || undefined,
               email: crm.email || undefined,
-              projectName: crm.projectName || undefined,
+              projectName:
+                projects.find((p) => p.id === currentProjectId)?.name ||
+                crm.projectName ||
+                undefined,
               leadCode: crm.leadCode || undefined,
             }),
           });
           const d = await res.json().catch(() => ({}));
           if (!res.ok) {
-            toast.error(typeof d.error === "string" ? d.error : "Assign failed");
+            toast.error(receptionApiError(d, "Could not check in this visitor. Select a salesperson and try again.", res.status));
             return;
           }
           toast.success(
@@ -1213,7 +1356,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
         setSelectedLeadId(leadId);
       }
       if (!leadId) {
-        toast.error("Could not resolve Titan CRM lead");
+        toast.error("Could not save this CRM lead for check-in. Search again, then select the lead and try again.");
         return;
       }
       await assign(leadId, assignSalesId, {}, { skipOtp });
@@ -1221,7 +1364,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     }
 
     if (!assignSalesId) {
-      toast.error("Select a salesperson");
+      toast.error("Select a salesperson before checking this visitor in.");
       return;
     }
     let leadId = selectedLeadId;
@@ -1229,7 +1372,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     if (scenario === "found_multi_partner") {
       const opt = partnerOptions.find((p) => partnerOptionKey(p) === selectedPartnerKey);
       if (!opt) {
-        toast.error("Select which partner and project they are visiting for today");
+        toast.error("Select which partner and project they are visiting for today, then check in.");
         return;
       }
       leadId =
@@ -1338,7 +1481,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     }
 
     if (!leadId) {
-      toast.error("No lead selected");
+      toast.error("Select a lead first, then continue.");
       return;
     }
     const lead = leads.find((l) => l.id === leadId) ?? leads[0];
@@ -1463,12 +1606,12 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
 
   const submitAssignEoi = async (opts?: { skipOtp?: boolean }) => {
     if (!assignLead || !eoiAssignSalesId) {
-      toast.error("Select a salesperson");
+      toast.error("Select a salesperson before checking this visitor in.");
       return;
     }
     const skipOtp = !!opts?.skipOtp;
     if (!skipOtp && !/^\d{6}$/.test(eoiAssignOtp)) {
-      toast.error("Enter the 6-digit OTP sent to the customer");
+      toast.error("Enter the 6-digit OTP sent to the customer email, or choose Proceed without OTP.");
       return;
     }
     setAssignBusy(true);
@@ -1489,7 +1632,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
       });
       const d = await res.json();
       if (!res.ok) {
-        toast.error(typeof d.error === "string" ? d.error : "Assign failed");
+        toast.error(receptionApiError(d, "Could not check in this visitor. Select a salesperson and try again.", res.status));
         return;
       }
       toast.success(
@@ -1779,13 +1922,45 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
         {tab === "walkin" && (
           <div className="mx-auto max-w-3xl space-y-5">
             <div className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+              <label className="mb-4 block text-sm font-medium text-gray-700">
+                Current project
+                <select
+                  className="mt-1 block w-full rounded-lg border border-gray-200 bg-white px-3 py-2.5 text-sm"
+                  value={currentProjectId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    const name = projects.find((p) => p.id === id)?.name || "";
+                    setCurrentProjectId(id);
+                    if (id) window.localStorage.setItem("reception.currentProjectId", id);
+                    else window.localStorage.removeItem("reception.currentProjectId");
+                    if (id) setWalkIn((w) => ({ ...w, projectId: id, projectName: name }));
+                  }}
+                >
+                  <option value="">
+                    {projects.length > 1 ? "Select the project for this desk…" : "Select project…"}
+                  </option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                {projectsError ? (
+                  <p className="mt-1 text-sm text-red-600">{projectsError}</p>
+                ) : null}
+              </label>
               <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">
                 Step 1 of 2
               </p>
               <h2 className="mt-1 text-lg font-semibold text-gray-900">Find the visitor</h2>
-              <p className="mt-1 text-sm text-gray-500">
+                <p className="mt-1 text-sm text-gray-500">
                 Ask for Lead ID, mobile number, or email.
               </p>
+              {projects.length > 1 && !currentProjectId ? (
+                <p className="mt-2 text-sm text-amber-800">
+                  Select Current project before searching. Site visits are recorded against that project, not the project the lead was punched on.
+                </p>
+              ) : null}
               <div className="mt-4 flex flex-col gap-2 sm:flex-row">
                 <Input
                   className="flex-1"
@@ -2138,6 +2313,9 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
                         }
                       />
                     )}
+                    {walkInErrors.project ? (
+                      <p className="mt-1 text-xs text-red-600">{walkInErrors.project}</p>
+                    ) : null}
                   </div>
                   <div>
                     <Label>Full name *</Label>
@@ -2145,13 +2323,24 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
                       value={walkIn.customerName}
                       onChange={(e) => setWalkIn({ ...walkIn, customerName: e.target.value })}
                     />
+                    {walkInErrors.customerName ? (
+                      <p className="mt-1 text-xs text-red-600">{walkInErrors.customerName}</p>
+                    ) : null}
                   </div>
                   <div>
                     <Label>Mobile *</Label>
                     <Input
                       value={walkIn.customerPhone}
+                      placeholder="India: 10 digits. Other countries: + and country code"
                       onChange={(e) => setWalkIn({ ...walkIn, customerPhone: e.target.value })}
                     />
+                    {walkInErrors.customerPhone ? (
+                      <p className="mt-1 text-xs text-red-600">{walkInErrors.customerPhone}</p>
+                    ) : (
+                      <p className="mt-1 text-xs text-gray-500">
+                        India: 10 digits. Other countries: include + and country code, for example +14155552671.
+                      </p>
+                    )}
                   </div>
                   <div className="sm:col-span-2">
                     <Label>Email (optional)</Label>
@@ -2159,6 +2348,9 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
                       value={walkIn.customerEmail}
                       onChange={(e) => setWalkIn({ ...walkIn, customerEmail: e.target.value })}
                     />
+                    {walkInErrors.customerEmail ? (
+                      <p className="mt-1 text-xs text-red-600">{walkInErrors.customerEmail}</p>
+                    ) : null}
                   </div>
                 </div>
                 <SalesAssignRow
@@ -2170,36 +2362,44 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
                     void registerWalkIn(Boolean(walkInSalesId), { skipOtp: true })
                   }
                   confirmLabel={walkInSalesId ? "Register & check in" : "Register walk-in"}
-                  disabled={!walkIn.customerName || !walkIn.customerPhone}
                   requireSales={false}
                   otp={siteVisitOtp}
                   onOtpChange={setSiteVisitOtp}
                   otpSending={otpSending}
                   otpHint="Email required on the walk-in form before OTP."
                   onSendOtp={async () => {
-                    if (!walkIn.customerEmail) {
-                      toast.error("Enter customer email to send OTP");
+                    if (!validateWalkIn()) return;
+                    if (!walkIn.customerEmail.trim()) {
+                      setWalkInErrors((current) => ({
+                        ...current,
+                        customerEmail: "Enter the visitor's email to send OTP, or register without OTP.",
+                      }));
+                      toast.error("Enter the visitor's email to send OTP, or register without OTP.");
                       return;
                     }
-                    const res = await fetch("/api/leads/walkin", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({
-                        customerName: walkIn.customerName,
-                        customerPhone: walkIn.customerPhone,
-                        customerEmail: walkIn.customerEmail || undefined,
-                        projectId: walkIn.projectId || undefined,
-                        projectName: walkIn.projectName || undefined,
-                      }),
-                    });
-                    const d = await res.json().catch(() => ({}));
-                    if (!res.ok) {
-                      toast.error(formatWalkInError(d));
-                      return;
-                    }
-                    if (d.lead?.id) {
-                      setSelectedLeadId(d.lead.id);
-                      await sendLeadOtp(d.lead.id);
+                    try {
+                      const res = await fetch("/api/leads/walkin", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          customerName: walkIn.customerName,
+                          customerPhone: walkIn.customerPhone,
+                          customerEmail: walkIn.customerEmail || undefined,
+                          projectId: walkIn.projectId || undefined,
+                          projectName: walkIn.projectName || undefined,
+                        }),
+                      });
+                      const d = await res.json().catch(() => ({}));
+                      if (!res.ok) {
+                        toast.error(formatWalkInError(d));
+                        return;
+                      }
+                      if (d.lead?.id) {
+                        setSelectedLeadId(d.lead.id);
+                        await sendLeadOtp(d.lead.id);
+                      }
+                    } catch {
+                      toast.error("Could not register this walk-in to send OTP. Check your connection and try again.");
                     }
                   }}
                 />

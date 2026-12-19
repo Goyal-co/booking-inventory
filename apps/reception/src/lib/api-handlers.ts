@@ -18,8 +18,19 @@ import {
   verifyCustomerOtp,
   consumeCustomerOtpVerified,
   isCustomerOtpVerified,
+  normalizeCustomerPhone,
 } from "@booking/database";
 import { walkInLeadSchema, leadAssignSchema } from "@booking/validators";
+
+function zodErrorMessage(error: z.ZodError, fallback: string) {
+  const flat = error.flatten();
+  const first =
+    flat.formErrors[0] ||
+    Object.values(flat.fieldErrors)
+      .flat()
+      .find((msg) => typeof msg === "string" && msg.trim());
+  return typeof first === "string" && first.trim() ? first : fallback;
+}
 import {
   GoyalCrmError,
   getGoyalCrmCapabilities,
@@ -47,7 +58,10 @@ function crmErrorResponse(err: unknown) {
     );
   }
   console.error("[reception] CRM error", err);
-  return NextResponse.json({ error: "CRM request failed" }, { status: 502 });
+  return NextResponse.json(
+    { error: "Could not complete the CRM request. Wait a moment and try again. If it keeps failing, contact support with the time of this attempt." },
+    { status: 502 },
+  );
 }
 
 const createEoiLeadSchema = z.object({
@@ -87,11 +101,15 @@ const bookEoiLeadSchema = z.object({
 
 export async function GET_leadsSearch(req: NextRequest) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const q = req.nextUrl.searchParams.get("q") ?? "";
   const trimmed = q.trim();
   const digits = trimmed.replace(/\D/g, "");
-  const phone = digits.length >= 10 ? digits.slice(-10) : undefined;
+  const phone =
+    digits.length >= 8
+      ? normalizeCustomerPhone(trimmed.startsWith("+") ? trimmed : digits)
+      : undefined;
+  const crmPhone = phone ? phone.replace(/^\+/, "") : undefined;
   const EXTERNAL_MS = Number(process.env.RECEPTION_SEARCH_EXTERNAL_TIMEOUT_MS || 3_000);
 
   // Local DB first (usually <200ms). External CRM/EOI run in parallel with hard caps.
@@ -106,7 +124,7 @@ export async function GET_leadsSearch(req: NextRequest) {
     try {
       return await getTitanCRMProvider().searchLead({
         leadId: /^(TITAN|CP-|WALKIN-|EOI-)/i.test(trimmed) ? trimmed : undefined,
-        phone: phone || (/^\d+$/.test(trimmed) ? trimmed : undefined),
+        phone: crmPhone || (/^\d+$/.test(trimmed) ? trimmed : undefined),
       });
     } catch {
       return null;
@@ -122,17 +140,17 @@ export async function GET_leadsSearch(req: NextRequest) {
     }
     try {
       const isEmail = trimmed.includes("@");
-      const isPhoneOnly = Boolean(phone && !/[A-Za-z@]/.test(trimmed));
+      const isPhoneOnly = Boolean(crmPhone && !/[A-Za-z@]/.test(trimmed));
       // One attempt only — dual fallbacks were doubling hung CRM waits.
       const params: Parameters<typeof listGoyalLeads>[0] = isEmail
         ? { page: 1, limit: 20, email: trimmed }
-        : isPhoneOnly && phone
-          ? { page: 1, limit: 20, phone }
+        : isPhoneOnly && crmPhone
+          ? { page: 1, limit: 20, phone: crmPhone }
           : {
               page: 1,
               limit: 20,
               search: trimmed,
-              ...(phone ? { phone } : {}),
+              ...(crmPhone ? { phone: crmPhone } : {}),
             };
 
       const listed = await listGoyalLeads(params, {
@@ -450,16 +468,20 @@ export async function GET_leadsSearch(req: NextRequest) {
 
 export async function POST_walkInLead(req: NextRequest) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const body = await req.json();
   const parsed = walkInLeadSchema.safeParse(body);
   if (!parsed.success) {
-    const flat = parsed.error.flatten();
-    const msg =
-      flat.formErrors[0] ||
-      Object.values(flat.fieldErrors).flat()[0] ||
-      "Invalid walk-in details";
-    return NextResponse.json({ error: msg, details: flat }, { status: 400 });
+    return NextResponse.json(
+      {
+        error: zodErrorMessage(
+          parsed.error,
+          "Enter the visitor name and a valid mobile number, then register again.",
+        ),
+        details: parsed.error.flatten(),
+      },
+      { status: 400 },
+    );
   }
   const { customerEmail, projectId, projectName, ...rest } = parsed.data;
   try {
@@ -482,7 +504,7 @@ export async function POST_walkInLead(req: NextRequest) {
   } catch (err) {
     console.error("[POST_walkInLead]", err);
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Registration failed" },
+      { error: err instanceof Error ? err.message : "Could not register this walk-in. Check the visitor name, mobile, and project, then try again." },
       { status: 500 }
     );
   }
@@ -490,20 +512,25 @@ export async function POST_walkInLead(req: NextRequest) {
 
 export async function POST_assignLead(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const { id } = await params;
   const body = await req.json();
   const parsed = leadAssignSchema.safeParse(body);
-  if (!parsed.success) return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: zodErrorMessage(parsed.error, "Select a salesperson, then check the visitor in.") },
+      { status: 400 },
+    );
+  }
 
   const lead = await prisma.leadRegistry.findFirst({
     where: { id, organizationId: user.organizationId },
     select: { id: true, customerEmail: true },
   });
-  if (!lead) return NextResponse.json({ error: "Lead not found" }, { status: 404 });
+  if (!lead) return NextResponse.json({ error: "Lead not found. Search again by mobile, email, or Lead ID." }, { status: 404 });
   if (!parsed.data.skipOtp && !lead.customerEmail) {
     return NextResponse.json(
-      { error: "Customer email is required to send OTP and complete site visit" },
+      { error: "This lead has no customer email, so OTP cannot be sent. Use Proceed without OTP to complete the site visit." },
       { status: 400 },
     );
   }
@@ -530,7 +557,10 @@ export async function POST_assignLead(req: NextRequest, { params }: { params: Pr
     },
   });
   if (!sales) {
-    return NextResponse.json({ error: "Salesperson not found" }, { status: 404 });
+    return NextResponse.json(
+      { error: "That salesperson is not available. Select another salesperson and try again." },
+      { status: 404 },
+    );
   }
 
   try {
@@ -549,9 +579,17 @@ export async function POST_assignLead(req: NextRequest, { params }: { params: Pr
     });
   } catch (e) {
     console.error("[POST_assignLead]", e);
-    const message = e instanceof Error ? e.message : "Assign failed";
+    const message = e instanceof Error ? e.message : "Could not check in this visitor. Try again.";
     const status = message === "Lead not found" ? 404 : 500;
-    return NextResponse.json({ error: message }, { status });
+    return NextResponse.json(
+      {
+        error:
+          status === 404
+            ? "Lead not found. Search again by mobile, email, or Lead ID."
+            : message,
+      },
+      { status },
+    );
   }
 }
 
@@ -561,7 +599,7 @@ export async function POST_leadSiteVisitOtpSend(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const { id } = await params;
 
   const lead = await prisma.leadRegistry.findFirst({
@@ -573,9 +611,12 @@ export async function POST_leadSiteVisitOtpSend(
       project: { select: { name: true } },
     },
   });
-  if (!lead) return NextResponse.json({ error: "Lead not found" }, { status: 404 });
+  if (!lead) return NextResponse.json({ error: "Lead not found. Search again by mobile, email, or Lead ID." }, { status: 404 });
   if (!lead.customerEmail) {
-    return NextResponse.json({ error: "Customer email is required to send OTP" }, { status: 400 });
+    return NextResponse.json(
+      { error: "This lead has no customer email, so OTP cannot be sent. Use Proceed without OTP to complete the site visit." },
+      { status: 400 },
+    );
   }
 
   const otp = generateCustomerOtp("SITE_VISIT", lead.id);
@@ -601,7 +642,7 @@ export async function POST_leadSiteVisitOtpSend(
       {
         error: emailResult.mocked
           ? "Email not sent — BREVO_API_KEY not loaded on reception. Set it in apps/reception/.env.local and restart the server."
-          : emailResult.error || "Failed to send OTP email",
+          : emailResult.error || "Could not send the OTP email. Check the customer email, then try again or use Proceed without OTP.",
         ...(process.env.NODE_ENV !== "production" ? { devOtp: otp } : {}),
       },
       { status: 502 },
@@ -628,23 +669,23 @@ export async function POST_leadSiteVisitOtpVerify(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const { id } = await params;
   const body = await req.json().catch(() => ({}));
   const otp = typeof body.otp === "string" ? body.otp.trim() : "";
   if (!/^\d{6}$/.test(otp)) {
-    return NextResponse.json({ error: "Enter the 6-digit OTP" }, { status: 400 });
+    return NextResponse.json({ error: "Enter the 6-digit OTP sent to the customer email." }, { status: 400 });
   }
 
   const lead = await prisma.leadRegistry.findFirst({
     where: { id, organizationId: user.organizationId },
     select: { id: true },
   });
-  if (!lead) return NextResponse.json({ error: "Lead not found" }, { status: 404 });
+  if (!lead) return NextResponse.json({ error: "Lead not found. Search again by mobile, email, or Lead ID." }, { status: 404 });
 
   if (!verifyCustomerOtp("SITE_VISIT", id, otp)) {
     logger.warn("reception.otp.verify", "invalid or expired OTP", { subjectId: id });
-    return NextResponse.json({ error: "Invalid or expired OTP" }, { status: 400 });
+    return NextResponse.json({ error: "Invalid or expired OTP. Send a new code to the customer email, or use Proceed without OTP." }, { status: 400 });
   }
   logger.info("reception.otp.verify", "OTP verified", { subjectId: id, purpose: "SITE_VISIT" });
   return NextResponse.json({ verified: true });
@@ -664,11 +705,14 @@ const materializeTitanSchema = z.object({
 /** Upsert Titan search hit into local LeadRegistry (Rudra Step 3). */
 export async function POST_materializeTitanLead(req: NextRequest) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const body = await req.json();
   const parsed = materializeTitanSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+    return NextResponse.json(
+      { error: zodErrorMessage(parsed.error, "Could not save this CRM lead. Search again and retry.") },
+      { status: 400 },
+    );
   }
   const { customerEmail, ...rest } = parsed.data;
   const lead = await upsertLeadFromTitanSearch({
@@ -713,17 +757,20 @@ const materializeEoiSchema = z.object({
 /** Upsert EOI Partner Portal identity association into local LeadRegistry. */
 export async function POST_materializeEoiLead(req: NextRequest) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const body = await req.json();
   const parsed = materializeEoiSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+    return NextResponse.json(
+      { error: zodErrorMessage(parsed.error, "Could not save this Partner Portal lead. Search again and retry.") },
+      { status: 400 },
+    );
   }
   const d = parsed.data;
   const phoneDigits = d.customerPhone.replace(/\D/g, "");
-  if (phoneDigits.length < 10) {
+  if (phoneDigits.length < 8) {
     return NextResponse.json(
-      { error: "A valid customer phone is required (not derived from Lead ID)" },
+      { error: "This Partner Portal lead has no usable mobile number. Ask the partner to correct the phone, or register the visitor as a walk-in." },
       { status: 400 }
     );
   }
@@ -731,7 +778,7 @@ export async function POST_materializeEoiLead(req: NextRequest) {
     leadId: d.publicLeadId,
     eoiCpLeadId: d.eoiCpLeadId,
     customerName: d.customerName,
-    customerPhone: phoneDigits.slice(-10),
+    customerPhone: normalizeCustomerPhone(d.customerPhone),
     customerEmail: d.customerEmail || undefined,
     organizationId: user.organizationId,
     cpId: d.cpId,
@@ -758,7 +805,7 @@ export async function POST_materializeEoiLead(req: NextRequest) {
 
 export async function GET_me() {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
 
   const access = await prisma.userProjectAccess.findMany({
     where: { userId: user.id },
@@ -782,7 +829,7 @@ export async function GET_me() {
 
 export async function GET_availableSalespersons(req: NextRequest) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
 
   const access = await prisma.userProjectAccess.findMany({
     where: { userId: user.id },
@@ -800,7 +847,7 @@ export async function GET_availableSalespersons(req: NextRequest) {
   let projectFilterIds = allowedProjectIds;
   if (projectIdParam) {
     if (!allowedProjectIds.includes(projectIdParam)) {
-      return NextResponse.json({ error: "Project not assigned to you" }, { status: 403 });
+      return NextResponse.json({ error: "That project is not assigned to this reception account. Select one of your assigned projects, or ask admin to add access." }, { status: 403 });
     }
     projectFilterIds = [projectIdParam];
   }
@@ -845,8 +892,8 @@ function visitRangeBounds(range: string, from?: string | null, to?: string | nul
   if (from || to) {
     const gte = from ? new Date(from) : undefined;
     const lte = to ? new Date(to) : undefined;
-    if (gte && Number.isNaN(gte.getTime())) return { error: "Invalid from date" as const };
-    if (lte && Number.isNaN(lte.getTime())) return { error: "Invalid to date" as const };
+    if (gte && Number.isNaN(gte.getTime())) return { error: "Enter a valid From date, then refresh the visit list." as const };
+    if (lte && Number.isNaN(lte.getTime())) return { error: "Enter a valid To date, then refresh the visit list." as const };
     if (lte) lte.setHours(23, 59, 59, 999);
     return {
       range: "custom" as const,
@@ -876,7 +923,7 @@ function visitRangeBounds(range: string, from?: string | null, to?: string | nul
 
 export async function GET_visitsToday(req?: NextRequest) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
 
   const sp = req?.nextUrl?.searchParams;
   const bounds = visitRangeBounds(
@@ -961,12 +1008,15 @@ export async function PATCH_visitReassign(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const { id } = await params;
   const body = await req.json().catch(() => ({}));
   const parsed = reassignVisitSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+    return NextResponse.json(
+      { error: zodErrorMessage(parsed.error, "Select a salesperson, then save the change.") },
+      { status: 400 },
+    );
   }
 
   try {
@@ -989,7 +1039,7 @@ export async function PATCH_visitReassign(
 
 export async function GET_projects() {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
 
   const access = await prisma.userProjectAccess.findMany({
     where: { userId: user.id },
@@ -1034,13 +1084,13 @@ function crmAuthHint(err: unknown, context: "list" | "staff" = "staff") {
 
 export async function GET_eoiCapabilities() {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   return NextResponse.json({ capabilities: getGoyalCrmCapabilities() });
 }
 
 export async function GET_eoiLeads(req: NextRequest) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
 
   const sp = req.nextUrl.searchParams;
   const page = Number(sp.get("page") ?? 1) || 1;
@@ -1097,11 +1147,14 @@ export async function GET_eoiLeads(req: NextRequest) {
 
 export async function POST_eoiLead(req: NextRequest) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const body = await req.json();
   const parsed = createEoiLeadSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+    return NextResponse.json(
+      { error: zodErrorMessage(parsed.error, "Check the lead details and try again.") },
+      { status: 400 },
+    );
   }
   const { email, ...rest } = parsed.data;
   const payload = {
@@ -1123,7 +1176,7 @@ export async function POST_eoiLead(req: NextRequest) {
 
 export async function GET_eoiLead(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const { id } = await params;
   try {
     const lead = await getGoyalLead(id);
@@ -1142,7 +1195,7 @@ export async function GET_eoiLead(_req: NextRequest, { params }: { params: Promi
 
 export async function GET_eoiMyLeads(req: NextRequest) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
 
   const sp = req.nextUrl.searchParams;
   const page = Number(sp.get("page") ?? 1) || 1;
@@ -1183,12 +1236,15 @@ export async function GET_eoiMyLeads(req: NextRequest) {
 
 export async function POST_eoiBook(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const { id } = await params;
   const body = await req.json();
   const parsed = bookEoiLeadSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+    return NextResponse.json(
+      { error: zodErrorMessage(parsed.error, "Check the booking details and try again.") },
+      { status: 400 },
+    );
   }
 
   // Webhook-created rows may only expose leadCode until list resolves UUID
@@ -1335,7 +1391,7 @@ export async function POST_eoiSiteVisitOtpSend(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const { id } = await params;
   const body = await req.json().catch(() => ({}));
   let email =
@@ -1352,7 +1408,7 @@ export async function POST_eoiSiteVisitOtpSend(
     }
   }
   if (!email) {
-    return NextResponse.json({ error: "Customer email is required to send OTP" }, { status: 400 });
+    return NextResponse.json({ error: "This CRM lead has no customer email, so OTP cannot be sent. Add an email on the lead, or use Proceed without OTP." }, { status: 400 });
   }
 
   const subjectId = `eoi:${id}`;
@@ -1374,7 +1430,7 @@ export async function POST_eoiSiteVisitOtpSend(
       {
         error: emailResult.mocked
           ? "Email not sent — BREVO_API_KEY not loaded on reception. Set it in apps/reception/.env.local and restart the server."
-          : emailResult.error || "Failed to send OTP email",
+          : emailResult.error || "Could not send the OTP email. Check the customer email, then try again or use Proceed without OTP.",
         ...(process.env.NODE_ENV !== "production" ? { devOtp: otp } : {}),
       },
       { status: 502 },
@@ -1400,12 +1456,15 @@ export async function POST_eoiAssign(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const { id } = await params;
   const body = await req.json();
   const parsed = assignEoiLeadSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+    return NextResponse.json(
+      { error: zodErrorMessage(parsed.error, "Select a salesperson, then check the visitor in.") },
+      { status: 400 },
+    );
   }
 
   const eoiOtpSubject = `eoi:${id}`;
@@ -1442,7 +1501,7 @@ export async function POST_eoiAssign(
     parsed.data.fullName || crmLead?.fullName || "EOI Lead";
   const phone = parsed.data.phone || crmLead?.phone;
   if (!phone) {
-    return NextResponse.json({ error: "Phone is required to assign this lead" }, { status: 400 });
+    return NextResponse.json({ error: "This lead has no mobile number, so it cannot be checked in. Search again, or register the visitor as a walk-in." }, { status: 400 });
   }
 
   const sales = await prisma.user.findFirst({
@@ -1454,7 +1513,10 @@ export async function POST_eoiAssign(
     },
   });
   if (!sales) {
-    return NextResponse.json({ error: "Salesperson not found" }, { status: 404 });
+    return NextResponse.json(
+      { error: "That salesperson is not available. Select another salesperson and try again." },
+      { status: 404 },
+    );
   }
 
   try {
@@ -1491,7 +1553,7 @@ export async function POST_eoiAssign(
   } catch (e) {
     console.error("[POST_eoiAssign]", e);
     return NextResponse.json(
-      { error: e instanceof Error ? e.message : "Assign failed" },
+      { error: e instanceof Error ? e.message : "Could not check in this visitor. Try again." },
       { status: 500 }
     );
   }
@@ -1510,12 +1572,15 @@ export async function POST_eoiSiteVisit(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const user = await getReceptionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const { id } = await params;
   const body = await req.json().catch(() => ({}));
   const parsed = siteVisitEoiLeadSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+    return NextResponse.json(
+      { error: zodErrorMessage(parsed.error, "Could not mark this site visit. Check the lead and try again.") },
+      { status: 400 },
+    );
   }
 
   let crmLead: Awaited<ReturnType<typeof getGoyalLead>> | null = null;

@@ -33,11 +33,35 @@ describe("walkInLeadSchema", () => {
     }
   });
 
-  it("rejects short phone", () => {
+  it("rejects short phone with an actionable message", () => {
     const parsed = walkInLeadSchema.safeParse({
       customerName: "Pratham test",
       customerPhone: "123",
     });
     expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.errors[0]?.message).toBe(
+        "Enter a valid mobile number. India: 10 digits. Other countries: include country code, for example +14155552671.",
+      );
+    }
+  });
+
+  it("rejects an empty phone with a missing-number message", () => {
+    const parsed = walkInLeadSchema.safeParse({
+      customerName: "Pratham test",
+      customerPhone: "",
+    });
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.errors[0]?.message).toBe("Enter the visitor's mobile number.");
+    }
+  });
+
+  it("accepts a foreign mobile with country code", () => {
+    const parsed = walkInLeadSchema.safeParse({
+      customerName: "Pratham test",
+      customerPhone: "+14155552671",
+    });
+    expect(parsed.success).toBe(true);
   });
 });
