@@ -839,11 +839,14 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
           typeof window !== "undefined"
             ? window.localStorage.getItem("reception.currentProjectId") || ""
             : "";
+        // Default Current project to the site being visited: last desk choice, else the first assigned project.
         const preferred =
-          next.find((p: { id: string }) => p.id === stored) ||
-          (next.length === 1 ? next[0] : null);
+          next.find((p: { id: string }) => p.id === stored) || next[0] || null;
         if (preferred) {
           setCurrentProjectId(preferred.id);
+          if (typeof window !== "undefined") {
+            window.localStorage.setItem("reception.currentProjectId", preferred.id);
+          }
           setWalkIn((w) =>
             w.projectId
               ? w
@@ -891,8 +894,8 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     if (walkIn.customerEmail.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(walkIn.customerEmail.trim())) {
       next.customerEmail = "Enter a valid email address, or leave email blank.";
     }
-    if (projects.length > 1 && !(walkIn.projectId || currentProjectId)) {
-      next.project = "Select Current project at the top of this desk so the walk-in is recorded against the project they came for.";
+    if (!(walkIn.projectId || currentProjectId) && projects.length > 0) {
+      next.project = "Select Current project at the top of this desk so the walk-in is recorded against the site being visited.";
     }
     setWalkInErrors(next);
     const first = next.customerName || next.customerPhone || next.customerEmail || next.project;
@@ -904,7 +907,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     if (!validateWalkIn()) return;
     const deskProject =
       projects.find((p) => p.id === (walkIn.projectId || currentProjectId)) ||
-      (projects.length === 1 ? projects[0] : undefined);
+      projects[0];
     const payload = {
       customerName: walkIn.customerName,
       customerPhone: walkIn.customerPhone,
@@ -954,12 +957,14 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
       }
     }
     setWalkInErrors({});
+    const resetDeskProject =
+      projects.find((p) => p.id === currentProjectId) || projects[0];
     setWalkIn({
       customerName: "",
       customerPhone: "",
       customerEmail: "",
-      projectId: projects.length === 1 ? projects[0].id : "",
-      projectName: projects.length === 1 ? projects[0].name : "",
+      projectId: resetDeskProject?.id || "",
+      projectName: resetDeskProject?.name || "",
     });
     setWalkInSalesId("");
     void refreshVisits();
@@ -989,8 +994,8 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     const visitProject =
       projects.find((p) => p.id === currentProjectId) ||
       (projects.length === 1 ? projects[0] : undefined);
-    if (projects.length > 1 && !visitProject) {
-      toast.error("Select Current project at the top of this desk before checking in. The site visit will be recorded against that project.");
+    if (!visitProject) {
+      toast.error("Select Current project at the top of this desk before checking in. The site visit is recorded against the site being visited, not the project on the lead.");
       return false;
     }
     let res: Response;
@@ -1005,8 +1010,8 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
           visitingPartnerCpId: partner?.visitingPartnerCpId,
           visitingPartnerName: partner?.visitingPartnerName,
           eoiCpLeadId: partner?.eoiCpLeadId,
-          projectId: visitProject?.id || partner?.projectId,
-          projectName: visitProject?.name || partner?.projectName,
+          projectId: visitProject.id,
+          projectName: visitProject.name,
         }),
       });
     } catch {
@@ -1049,7 +1054,17 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
     }
     setOtpSending(true);
     try {
-      const res = await fetch(`/api/leads/${leadId}/otp/send`, { method: "POST" });
+      const visitProject =
+        projects.find((p) => p.id === currentProjectId) ||
+        (projects.length === 1 ? projects[0] : undefined);
+      const res = await fetch(`/api/leads/${leadId}/otp/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          projectId: visitProject?.id,
+          projectName: visitProject?.name,
+        }),
+      });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error(receptionApiError(d, "Could not send OTP. Confirm the customer email is correct, or use Proceed without OTP.", res.status));
@@ -1077,7 +1092,9 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           email: crmLead.email || undefined,
-          projectName: crmLead.projectName || undefined,
+          projectName:
+            projects.find((p) => p.id === currentProjectId)?.name ||
+            (projects.length === 1 ? projects[0].name : undefined),
         }),
       });
       const d = await res.json().catch(() => ({}));
@@ -1272,8 +1289,8 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
 
   const confirmAndAssign = async (opts?: { skipOtp?: boolean }) => {
     const skipOtp = !!opts?.skipOtp;
-    if (projects.length > 1 && !currentProjectId) {
-      toast.error("Select Current project at the top of this desk before checking in. The site visit will be recorded against that project.");
+    if (!currentProjectId && projects.length !== 1) {
+      toast.error("Select Current project at the top of this desk before checking in. The site visit is recorded against the site being visited, not the project on the lead.");
       return;
     }
     if (selectedKind === "crm") {
@@ -1312,8 +1329,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
               email: crm.email || undefined,
               projectName:
                 projects.find((p) => p.id === currentProjectId)?.name ||
-                crm.projectName ||
-                undefined,
+                (projects.length === 1 ? projects[0].name : undefined),
               leadCode: crm.leadCode || undefined,
             }),
           });
@@ -1936,9 +1952,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
                     if (id) setWalkIn((w) => ({ ...w, projectId: id, projectName: name }));
                   }}
                 >
-                  <option value="">
-                    {projects.length > 1 ? "Select the project for this desk…" : "Select project…"}
-                  </option>
+                  <option value="">Select the site being visited…</option>
                   {projects.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
@@ -1947,7 +1961,11 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
                 </select>
                 {projectsError ? (
                   <p className="mt-1 text-sm text-red-600">{projectsError}</p>
-                ) : null}
+                ) : (
+                  <p className="mt-1 text-xs font-normal text-gray-500">
+                    This is the site being visited. Change it if this desk is covering another project today.
+                  </p>
+                )}
               </label>
               <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">
                 Step 1 of 2
@@ -1956,9 +1974,17 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
                 <p className="mt-1 text-sm text-gray-500">
                 Ask for Lead ID, mobile number, or email.
               </p>
-              {projects.length > 1 && !currentProjectId ? (
+              {!currentProjectId && projects.length > 0 ? (
                 <p className="mt-2 text-sm text-amber-800">
-                  Select Current project before searching. Site visits are recorded against that project, not the project the lead was punched on.
+                  Select Current project before searching. Site visits are recorded against the site being visited, not the project the lead was punched on.
+                </p>
+              ) : currentProjectId ? (
+                <p className="mt-2 text-sm text-gray-600">
+                  Site visits will be recorded against{" "}
+                  <span className="font-medium text-gray-900">
+                    {projects.find((p) => p.id === currentProjectId)?.name || "the current project"}
+                  </span>
+                  , even if the lead was punched on another project.
                 </p>
               ) : null}
               <div className="mt-4 flex flex-col gap-2 sm:flex-row">
@@ -2107,7 +2133,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
                             <div className="flex flex-wrap items-center gap-2">
                               <StatusChip tone="info">Partner Portal</StatusChip>
                               <p className="text-base font-semibold text-gray-900">
-                                {p.projectName || p.tag || "Project not specified"}
+                                {p.partnerName || "Channel Partner"}
                               </p>
                               {p.journeyStatus === "BOOKED" ? (
                                 <StatusChip tone="ok">Booked</StatusChip>
@@ -2142,6 +2168,10 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
                             </div>
                             <div className="mt-3 grid gap-3 sm:grid-cols-2">
                               <FieldRow label="Channel partner" value={p.partnerName} />
+                              <FieldRow
+                                label="Punched project"
+                                value={p.projectName || p.tag || "Not specified"}
+                              />
                               <FieldRow label="Lead ID" value={p.publicLeadId || leads[0]?.leadId} />
                               <FieldRow
                                 label="Punched on"

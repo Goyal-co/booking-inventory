@@ -76,6 +76,10 @@ export const leadAssignSchema = z
   .refine((d) => d.skipOtp === true || /^\d{6}$/.test((d.otp ?? "").trim()), {
     message: "Enter the 6-digit OTP or choose Proceed without OTP",
     path: ["otp"],
+  })
+  .refine((d) => Boolean(d.projectId?.trim() || d.projectName?.trim()), {
+    message: "Select Current project before checking in. The site visit is recorded against the site being visited.",
+    path: ["projectId"],
   });
 
 export const integrationEventSchema = z.object({

@@ -840,7 +840,7 @@ export function mapLeadForBookingSearch(
       id: v.id,
       status: v.status,
       checkedInAt: v.checkedInAt.toISOString(),
-      projectName: v.projectName || lead.project?.name || null,
+      projectName: v.projectName || null,
       visitingCpId: v.visitingCpId || noteCp?.cpId || null,
       visitingCpName: v.visitingCpName || noteCp?.partnerName || null,
       salesUserName: v.salesUser?.name ?? null,
@@ -1032,6 +1032,19 @@ export async function assignLeadToSales(
     projectId: visiting?.projectId,
     projectName: visiting?.projectName,
   });
+  const visitingProject = visitingProjectId
+    ? await prisma.project.findFirst({
+        where: { id: visitingProjectId, organizationId: existing.organizationId },
+        select: { id: true, name: true },
+      })
+    : null;
+  const visitProjectName =
+    visitingProject?.name || visiting?.projectName?.trim() || undefined;
+  if (!visitingProjectId && !visitProjectName) {
+    throw new Error(
+      "Select Current project before checking in. The site visit is recorded against the site being visited."
+    );
+  }
   // Keep the punched/registered project on the lead. The site visit records today's desk project.
   const localProjectId = existing.projectId || visitingProjectId || undefined;
 
@@ -1050,8 +1063,8 @@ export async function assignLeadToSales(
     },
   });
 
-  const projectId = visitingProjectId || localProjectId || lead.project?.id || undefined;
-  const projectName = visiting?.projectName || lead.project?.name || undefined;
+  const projectId = visitingProjectId || undefined;
+  const projectName = visitProjectName;
 
   await prisma.siteVisit.create({
     data: {

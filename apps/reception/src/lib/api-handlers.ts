@@ -518,7 +518,12 @@ export async function POST_assignLead(req: NextRequest, { params }: { params: Pr
   const parsed = leadAssignSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(
-      { error: zodErrorMessage(parsed.error, "Select a salesperson, then check the visitor in.") },
+      {
+        error: zodErrorMessage(
+          parsed.error,
+          "Select Current project and a salesperson, then check the visitor in. The site visit is recorded against the site being visited.",
+        ),
+      },
       { status: 400 },
     );
   }
@@ -595,12 +600,15 @@ export async function POST_assignLead(req: NextRequest, { params }: { params: Pr
 
 /** Send site-visit OTP to the lead's customer email. */
 export async function POST_leadSiteVisitOtpSend(
-  _req: NextRequest,
+  req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
   const user = await getReceptionUser();
   if (!user) return NextResponse.json({ error: "Your session expired. Sign in again, then retry this action." }, { status: 401 });
   const { id } = await params;
+  const body = await req.json().catch(() => ({}));
+  const requestedProjectName =
+    typeof body?.projectName === "string" ? body.projectName.trim() : "";
 
   const lead = await prisma.leadRegistry.findFirst({
     where: { id, organizationId: user.organizationId },
@@ -622,7 +630,7 @@ export async function POST_leadSiteVisitOtpSend(
   const otp = generateCustomerOtp("SITE_VISIT", lead.id);
   const { subject, html } = otpVerificationEmail({
     otp,
-    projectName: lead.project?.name,
+    projectName: requestedProjectName || lead.project?.name,
     purpose: "SITE_VISIT",
   });
   const emailResult = await sendEmail({
@@ -963,15 +971,7 @@ export async function GET_visitsToday(req?: NextRequest) {
   return NextResponse.json({
     range: bounds.range,
     visits: visits.map((v) => {
-      const intentProject =
-        typeof v.lead?.intentType === "string" && v.lead.intentType.startsWith("eoi:")
-          ? v.lead.intentType.slice(4).replace(/\|booked$/i, "").trim()
-          : "";
-      const projectName =
-        v.projectName ||
-        v.lead?.project?.name ||
-        intentProject ||
-        null;
+      const projectName = v.projectName || null;
       return {
         id: v.id,
         checkedInAt: v.checkedInAt,
@@ -1384,6 +1384,10 @@ const assignEoiLeadSchema = z
   .refine((d) => d.skipOtp === true || /^\d{6}$/.test((d.otp ?? "").trim()), {
     message: "Enter the 6-digit OTP or choose Proceed without OTP",
     path: ["otp"],
+  })
+  .refine((d) => Boolean(d.projectName?.trim()), {
+    message: "Select Current project before checking in. The site visit is recorded against the site being visited.",
+    path: ["projectName"],
   });
 
 export async function POST_eoiSiteVisitOtpSend(
@@ -1529,7 +1533,7 @@ export async function POST_eoiAssign(
       customerName: fullName,
       customerPhone: phone,
       customerEmail: parsed.data.email || crmLead?.email || null,
-      projectName: parsed.data.projectName || crmLead?.projectName || null,
+      projectName: parsed.data.projectName || null,
       notes: parsed.data.notes,
     });
 
@@ -1539,7 +1543,7 @@ export async function POST_eoiAssign(
       sales.id,
       parsed.data.notes,
       {
-        projectName: parsed.data.projectName || crmLead?.projectName || undefined,
+        projectName: parsed.data.projectName || undefined,
       }
     );
 
