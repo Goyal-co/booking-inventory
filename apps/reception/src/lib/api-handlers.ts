@@ -87,6 +87,8 @@ const createEoiLeadSchema = z.object({
 const bookEoiLeadSchema = z.object({
   booked: z.boolean().default(true),
   bookedDate: z.string().optional(),
+  projectId: z.string().optional(),
+  projectName: z.string().optional(),
   dateOfBirth: z.string().min(1),
   maritalStatus: z.string().min(1),
   nationality: z.string().min(1),
@@ -630,7 +632,7 @@ export async function POST_leadSiteVisitOtpSend(
   const otp = generateCustomerOtp("SITE_VISIT", lead.id);
   const { subject, html } = otpVerificationEmail({
     otp,
-    projectName: requestedProjectName || lead.project?.name,
+    projectName: requestedProjectName || undefined,
     purpose: "SITE_VISIT",
   });
   const emailResult = await sendEmail({
@@ -1274,6 +1276,23 @@ export async function POST_eoiBook(req: NextRequest, { params }: { params: Promi
     }
   }
 
+  const registryForVisit = await prisma.leadRegistry.findFirst({
+    where: {
+      organizationId: user.organizationId,
+      OR: [{ goyalCrmId: bookId }, { goyalLeadCode: id }, { leadId: id }],
+    },
+    select: { id: true },
+  });
+  const latestVisit = registryForVisit
+    ? await prisma.siteVisit.findFirst({
+        where: { leadId: registryForVisit.id },
+        orderBy: { checkedInAt: "desc" },
+        select: { projectId: true, projectName: true },
+      })
+    : null;
+  const bookVisitProjectId = parsed.data.projectId || latestVisit?.projectId || undefined;
+  const bookVisitProjectName = parsed.data.projectName || latestVisit?.projectName || undefined;
+
   try {
     const caps = getGoyalCrmCapabilities();
     if (caps.canBook) {
@@ -1282,6 +1301,8 @@ export async function POST_eoiBook(req: NextRequest, { params }: { params: Promi
           siteVisit: true,
           siteVisitDone: true,
           notes: "Site visit completed before booking (Reception)",
+          projectId: bookVisitProjectId,
+          projectName: bookVisitProjectName,
         });
       } catch (svErr) {
         console.warn("[POST_eoiBook] CRM site-visit before book (non-fatal)", svErr);
@@ -1315,7 +1336,12 @@ export async function POST_eoiBook(req: NextRequest, { params }: { params: Promi
               ...(registry.cpId ? { visitingCpId: registry.cpId } : {}),
             },
             orderBy: { checkedInAt: "desc" },
-            select: { visitingCpName: true, visitingCpId: true },
+            select: {
+              visitingCpName: true,
+              visitingCpId: true,
+              projectId: true,
+              projectName: true,
+            },
           })
         : null;
       const cpName =
@@ -1323,6 +1349,10 @@ export async function POST_eoiBook(req: NextRequest, { params }: { params: Promi
         visitCp.visitingCpName !== visitCp.visitingCpId
           ? visitCp.visitingCpName
           : undefined;
+      const visitProjectId =
+        bookVisitProjectId || visitCp?.projectId || undefined;
+      const visitProjectName =
+        bookVisitProjectName || visitCp?.projectName || undefined;
 
       const notifyBase = {
         leadId: registry?.leadId || lead.leadCode,
@@ -1331,8 +1361,8 @@ export async function POST_eoiBook(req: NextRequest, { params }: { params: Promi
         cpName,
         crmLeadId: lead.id || bookId,
         phone: registry?.customerPhone || lead.phone || phoneDigits,
-        projectId: registry?.project?.id,
-        projectName: registry?.project?.name || lead.projectName,
+        projectId: visitProjectId,
+        projectName: visitProjectName,
         completedAt: new Date(),
       };
 
@@ -1375,6 +1405,7 @@ const assignEoiLeadSchema = z
     fullName: z.string().min(1).optional(),
     phone: z.string().min(5).optional(),
     email: z.string().email().optional().or(z.literal("")),
+    projectId: z.string().optional(),
     projectName: z.string().optional(),
     leadCode: z.string().optional(),
     notes: z.string().optional(),
@@ -1400,13 +1431,15 @@ export async function POST_eoiSiteVisitOtpSend(
   const body = await req.json().catch(() => ({}));
   let email =
     typeof body.email === "string" && body.email.includes("@") ? body.email.trim() : "";
-  let projectName = typeof body.projectName === "string" ? body.projectName : undefined;
+  const projectName =
+    typeof body.projectName === "string" && body.projectName.trim()
+      ? body.projectName.trim()
+      : undefined;
 
   if (!email) {
     try {
       const crmLead = await getGoyalLead(id);
       email = crmLead?.email || "";
-      projectName = projectName || crmLead?.projectName || undefined;
     } catch {
       /* ignore */
     }
@@ -1533,7 +1566,7 @@ export async function POST_eoiAssign(
       customerName: fullName,
       customerPhone: phone,
       customerEmail: parsed.data.email || crmLead?.email || null,
-      projectName: parsed.data.projectName || null,
+      projectName: crmLead?.projectName || null,
       notes: parsed.data.notes,
     });
 
@@ -1543,6 +1576,7 @@ export async function POST_eoiAssign(
       sales.id,
       parsed.data.notes,
       {
+        projectId: parsed.data.projectId || undefined,
         projectName: parsed.data.projectName || undefined,
       }
     );
@@ -1563,12 +1597,18 @@ export async function POST_eoiAssign(
   }
 }
 
-const siteVisitEoiLeadSchema = z.object({
-  phone: z.string().min(5).optional(),
-  projectName: z.string().optional(),
-  notes: z.string().optional(),
-  salesUserId: z.string().optional(),
-});
+const siteVisitEoiLeadSchema = z
+  .object({
+    phone: z.string().min(5).optional(),
+    projectId: z.string().optional(),
+    projectName: z.string().optional(),
+    notes: z.string().optional(),
+    salesUserId: z.string().optional(),
+  })
+  .refine((d) => Boolean(d.projectId?.trim() || d.projectName?.trim()), {
+    message: "Select Current project before checking in. The site visit is recorded against the site being visited.",
+    path: ["projectName"],
+  });
 
 /** Reception EOI desk → mark site visit done in CRM + sync EOI_CP (no local assign). */
 export async function POST_eoiSiteVisit(
@@ -1617,6 +1657,8 @@ export async function POST_eoiSiteVisit(
         siteVisit: true,
         siteVisitDone: true,
         notes: parsed.data.notes || "Site visit done (Reception EOI desk)",
+        projectId: parsed.data.projectId,
+        projectName: parsed.data.projectName,
       });
       crmSynced = true;
     }
@@ -1631,7 +1673,8 @@ export async function POST_eoiSiteVisit(
       leadId: crmLead?.leadCode,
       crmLeadId: crmLead?.id || bookId,
       phone,
-      projectName: parsed.data.projectName || crmLead?.projectName,
+      projectId: parsed.data.projectId,
+      projectName: parsed.data.projectName,
       completedAt: new Date(),
     });
   } catch (e) {

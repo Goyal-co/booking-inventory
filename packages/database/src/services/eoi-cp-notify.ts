@@ -150,15 +150,6 @@ export async function notifyEoiPartnerPortalResolved(
     }
 
     let associations = identity.associations;
-    if (input.projectId) {
-      associations = associations.filter((a) => a.projectId === input.projectId);
-    }
-    if (input.projectName) {
-      const name = input.projectName.toLowerCase();
-      associations = associations.filter(
-        (a) => a.projectName.toLowerCase() === name
-      );
-    }
     if (input.cpId) {
       associations = associations.filter((a) => a.cpId === input.cpId);
     }
@@ -177,8 +168,8 @@ export async function notifyEoiPartnerPortalResolved(
         cpId: input.cpId || assoc.cpId,
         cpName: input.cpName || assoc.cpName,
         phone,
-        projectId: input.projectId || assoc.projectId,
-        projectName: input.projectName || assoc.projectName,
+        projectId: input.projectId,
+        projectName: input.projectName,
       });
       if (result.ok) {
         anyOk = true;

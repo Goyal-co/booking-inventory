@@ -522,6 +522,8 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
   const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([]);
   const [projectsError, setProjectsError] = useState("");
   const [currentProjectId, setCurrentProjectId] = useState("");
+  const currentDeskProject =
+    projects.find((p) => p.id === currentProjectId) || projects[0];
 
   // EOI CRM
   const [eoiLeads, setEoiLeads] = useState<EoiLead[]>([]);
@@ -1092,9 +1094,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           email: crmLead.email || undefined,
-          projectName:
-            projects.find((p) => p.id === currentProjectId)?.name ||
-            (projects.length === 1 ? projects[0].name : undefined),
+          projectName: currentDeskProject?.name,
         }),
       });
       const d = await res.json().catch(() => ({}));
@@ -1327,9 +1327,8 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
               fullName: crm.fullName || undefined,
               phone: crm.phone || undefined,
               email: crm.email || undefined,
-              projectName:
-                projects.find((p) => p.id === currentProjectId)?.name ||
-                (projects.length === 1 ? projects[0].name : undefined),
+              projectId: currentDeskProject?.id,
+              projectName: currentDeskProject?.name,
               leadCode: crm.leadCode || undefined,
             }),
           });
@@ -1642,7 +1641,8 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
           fullName: assignLead.fullName,
           phone: assignLead.phone,
           email: assignLead.email || undefined,
-          projectName: assignLead.projectName || undefined,
+          projectId: currentDeskProject?.id,
+          projectName: currentDeskProject?.name,
           leadCode: assignLead.leadCode,
         }),
       });
@@ -1681,7 +1681,12 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
       const res = await fetch(`/api/eoi/leads/${selected.id}/book`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ booked: true, ...bookForm }),
+        body: JSON.stringify({
+          booked: true,
+          ...bookForm,
+          projectId: currentDeskProject?.id,
+          projectName: currentDeskProject?.name,
+        }),
       });
       const d = await res.json();
       if (!res.ok) {
@@ -2882,7 +2887,7 @@ export function ReceptionDesk({ tab }: { tab: ReceptionDeskTab }) {
                       headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({
                         email: assignLead.email || undefined,
-                        projectName: assignLead.projectName || undefined,
+                        projectName: currentDeskProject?.name,
                       }),
                     });
                     const d = await res.json().catch(() => ({}));

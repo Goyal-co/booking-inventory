@@ -747,6 +747,14 @@ async function findOpenSiteVisitForLead(leadRegistryId: string) {
   });
 }
 
+/** Reception check-in already completes the visit, so outbound APIs need the latest visit project. */
+async function findLatestSiteVisitForLead(leadRegistryId: string) {
+  return prisma.siteVisit.findFirst({
+    where: { leadId: leadRegistryId },
+    orderBy: { checkedInAt: "desc" },
+  });
+}
+
 async function completeOpenSiteVisit(
   leadRegistryId: string,
   salesUserId: string,
@@ -1087,6 +1095,8 @@ export async function assignLeadToSales(
       leadId: lead.leadId,
       salesUserId,
       notes: combinedNotes,
+      projectId,
+      projectName,
       ...(visiting?.visitingPartnerCpId
         ? { cpId: visiting.visitingPartnerCpId, cpName: visiting.visitingPartnerName }
         : {}),
@@ -1701,7 +1711,11 @@ export async function markDirectLeadSiteVisitDone(input: {
   if (!lead) throw new Error("Lead not found");
   if (lead.assignedSalesId !== input.salesUserId) throw new Error("Lead is not assigned to you");
 
-  const openVisit = await findOpenSiteVisitForLead(lead.id);
+  const openVisit =
+    (await findOpenSiteVisitForLead(lead.id)) ||
+    (await findLatestSiteVisitForLead(lead.id));
+  const visitProjectId = openVisit?.projectId || undefined;
+  const visitProjectName = openVisit?.projectName || undefined;
   const cpId = openVisit?.visitingCpId || lead.cpId;
   const cpName =
     (openVisit?.visitingCpName &&
@@ -1720,8 +1734,8 @@ export async function markDirectLeadSiteVisitDone(input: {
     visitingCpName: cpName,
     publicLeadId: lead.leadId,
     eoiCpLeadId: openVisit?.eoiCpLeadId || lead.eoiCpLeadId,
-    projectId: openVisit?.projectId,
-    projectName: openVisit?.projectName,
+    projectId: visitProjectId,
+    projectName: visitProjectName,
   });
 
   const salesUser = await prisma.user.findUnique({
@@ -1762,16 +1776,16 @@ export async function markDirectLeadSiteVisitDone(input: {
         siteVisitDoneDate: new Date().toISOString().slice(0, 10),
         notes: input.notes,
         leadId: lead.leadId,
-        projectId: openVisit?.projectId || lead.projectId || undefined,
-        projectName: openVisit?.projectName || undefined,
+        projectId: visitProjectId,
+        projectName: visitProjectName,
         visitingCpId: cpId ?? undefined,
         visitingCpName: cpName ?? undefined,
         salespersonId: input.salesUserId,
         salespersonName: salesUser?.name ?? undefined,
         siteVisitHistory: [
           {
-            projectId: openVisit?.projectId || lead.projectId,
-            projectName: openVisit?.projectName,
+            projectId: visitProjectId,
+            projectName: visitProjectName,
             cpId: cpId,
             cpName: cpName,
             salespersonName: salesUser?.name,
@@ -1788,11 +1802,6 @@ export async function markDirectLeadSiteVisitDone(input: {
 
   try {
     const { notifyEoiPartnerPortalResolved } = await import("./eoi-cp-notify");
-    const projectHint =
-      openVisit?.projectName ||
-      (typeof lead.intentType === "string" && lead.intentType.startsWith("eoi:")
-        ? stripBookedIntent(lead.intentType).slice(4)
-        : undefined);
     await notifyEoiPartnerPortalResolved({
       event: "site_visit.completed",
       leadId: lead.leadId,
@@ -1801,7 +1810,8 @@ export async function markDirectLeadSiteVisitDone(input: {
       cpName: cpName ?? undefined,
       crmLeadId: lead.goyalCrmId || lead.titanCrmId,
       phone: lead.customerPhone,
-      projectName: projectHint,
+      projectId: visitProjectId,
+      projectName: visitProjectName,
       salespersonId: input.salesUserId,
       salespersonName: salesUser?.name,
       completedAt: new Date(),
@@ -1843,8 +1853,12 @@ export async function markDirectLeadBooked(input: {
     });
   }
 
-  const openVisit = await findOpenSiteVisitForLead(lead.id);
+  const openVisit =
+    (await findOpenSiteVisitForLead(lead.id)) ||
+    (await findLatestSiteVisitForLead(lead.id));
   const projectFromAssignment = openVisit?.projectName || undefined;
+  const visitProjectId = openVisit?.projectId || undefined;
+  const visitProjectName = openVisit?.projectName || undefined;
   const baseIntent = projectFromAssignment
     ? `eoi:${projectFromAssignment}`
     : stripBookedIntent(lead.intentType) || "booking";
@@ -1967,8 +1981,8 @@ export async function markDirectLeadBooked(input: {
         visitingCpName: resolvedCpName,
         publicLeadId: lead.leadId,
         eoiCpLeadId: openVisit?.eoiCpLeadId || lead.eoiCpLeadId,
-        projectId: openVisit?.projectId,
-        projectName: openVisit?.projectName,
+        projectId: visitProjectId,
+        projectName: visitProjectName,
       }
     );
 
@@ -1983,8 +1997,8 @@ export async function markDirectLeadBooked(input: {
             siteVisitDoneDate: new Date().toISOString().slice(0, 10),
             notes: "Site visit completed with direct booking",
             leadId: lead.leadId,
-            projectId: openVisit?.projectId || lead.projectId || undefined,
-            projectName: openVisit?.projectName || undefined,
+            projectId: visitProjectId,
+            projectName: visitProjectName,
             visitingCpId: lead.cpId ?? undefined,
             visitingCpName: resolvedCpName ?? undefined,
             salespersonId: input.salesUserId,
@@ -1997,11 +2011,6 @@ export async function markDirectLeadBooked(input: {
 
     try {
       const { notifyEoiPartnerPortalResolved } = await import("./eoi-cp-notify");
-      const projectHint =
-        projectFromAssignment ||
-        (typeof baseIntent === "string" && baseIntent.startsWith("eoi:")
-          ? baseIntent.slice(4)
-          : undefined);
       const salesUser = await prisma.user.findUnique({
         where: { id: input.salesUserId },
         select: { name: true },
@@ -2014,7 +2023,8 @@ export async function markDirectLeadBooked(input: {
         cpName: resolvedCpName ?? undefined,
         crmLeadId: lead.goyalCrmId || lead.titanCrmId,
         phone: lead.customerPhone,
-        projectName: projectHint,
+        projectId: visitProjectId,
+        projectName: visitProjectName,
         salespersonId: input.salesUserId,
         salespersonName: salesUser?.name,
         completedAt: new Date(),
@@ -2042,11 +2052,6 @@ export async function markDirectLeadBooked(input: {
 
   try {
     const { notifyEoiPartnerPortalResolved } = await import("./eoi-cp-notify");
-    const projectHint =
-      projectFromAssignment ||
-      (typeof baseIntent === "string" && baseIntent.startsWith("eoi:")
-        ? baseIntent.slice(4)
-        : undefined);
     const salesUser = await prisma.user.findUnique({
       where: { id: input.salesUserId },
       select: { name: true },
@@ -2059,7 +2064,8 @@ export async function markDirectLeadBooked(input: {
       cpName: bookedWithCpName,
       crmLeadId: lead.goyalCrmId || lead.titanCrmId,
       phone: lead.customerPhone,
-      projectName: projectHint,
+      projectId: visitProjectId,
+      projectName: visitProjectName,
       salespersonId: input.salesUserId,
       salespersonName: salesUser?.name,
       completedAt: new Date(),

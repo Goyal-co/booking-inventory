@@ -37,6 +37,8 @@ export interface TitanCRMProvider {
     notes?: string;
     cpId?: string;
     cpName?: string;
+    projectId?: string;
+    projectName?: string;
   }): Promise<void>;
   syncBlock(data: { blockId: string; leadId?: string; projectName: string; unitNumber: string }): Promise<{ crmId: string }>;
   syncBooking(data: TitanBookingPayload): Promise<{ crmId: string }>;
